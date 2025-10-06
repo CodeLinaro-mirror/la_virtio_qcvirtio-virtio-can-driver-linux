@@ -5,6 +5,7 @@
  * CAN bus driver for the Virtio CAN controller
  */
 
+#include "include/uapi/linux/virtio_can.h"
 #include <linux/atomic.h>
 #include <linux/idr.h>
 #include <linux/interrupt.h>
@@ -18,7 +19,6 @@
 #include <linux/virtio.h>
 #include <linux/virtio_ring.h>
 #include <linux/version.h>
-#include <linux/virtio_can.h>
 
 #ifndef VIRTIO_ID_CAN
 #define VIRTIO_ID_CAN 36
@@ -31,9 +31,7 @@
 #define VIRTIO_CAN_QUEUE_COUNT 3
 
 #define CAN_KNOWN_FLAGS \
-	(VIRTIO_CAN_FLAGS_EXTENDED |\
-	 VIRTIO_CAN_FLAGS_FD |\
-	 VIRTIO_CAN_FLAGS_RTR)
+	(VIRTIO_CAN_FLAGS_EXTENDED | VIRTIO_CAN_FLAGS_FD | VIRTIO_CAN_FLAGS_RTR)
 
 /* Max. number of in flight TX messages */
 #define VIRTIO_CAN_ECHO_SKB_MAX 128
@@ -42,8 +40,7 @@
 /* ida_simple_get() and ida_simple_remove() are deprecated in upstream */
 #define ida_alloc_range(ida, min, max, flags) \
 	ida_simple_get((ida), (min), (max) + 1, (flags))
-#define ida_free(ida, id) \
-	ida_simple_remove(ida, id)
+#define ida_free(ida, id) ida_simple_remove(ida, id)
 #endif
 
 struct virtio_can_tx {
@@ -55,7 +52,7 @@ struct virtio_can_tx {
 
 /* virtio_can private data structure */
 struct virtio_can_priv {
-	struct can_priv can;	/* must be the first member */
+	struct can_priv can; /* must be the first member */
 	/* NAPI for RX messages */
 	struct napi_struct napi;
 	/* NAPI for TX messages */
@@ -348,9 +345,11 @@ static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
 
 	if (cf->can_id & CAN_EFF_FLAG) {
 		can_flags |= VIRTIO_CAN_FLAGS_EXTENDED;
-		can_tx_msg->tx_out.can_id = cpu_to_le32(cf->can_id & CAN_EFF_MASK);
+		can_tx_msg->tx_out.can_id =
+			cpu_to_le32(cf->can_id & CAN_EFF_MASK);
 	} else {
-		can_tx_msg->tx_out.can_id = cpu_to_le32(cf->can_id & CAN_SFF_MASK);
+		can_tx_msg->tx_out.can_id =
+			cpu_to_le32(cf->can_id & CAN_SFF_MASK);
 	}
 	if (cf->can_id & CAN_RTR_FLAG)
 		can_flags |= VIRTIO_CAN_FLAGS_RTR;
@@ -414,8 +413,9 @@ static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
 
 	/* Normal flow control: stop queue when no transmission slots left */
 	if (atomic_read(&priv->tx_inflight) >= priv->can.echo_skb_max ||
-	    vq->num_free == 0 || (vq->num_free < ARRAY_SIZE(sgs) &&
-	    !virtio_has_feature(vq->vdev, VIRTIO_RING_F_INDIRECT_DESC))) {
+	    vq->num_free == 0 ||
+	    (vq->num_free < ARRAY_SIZE(sgs) &&
+	     !virtio_has_feature(vq->vdev, VIRTIO_RING_F_INDIRECT_DESC))) {
 		netif_stop_queue(dev);
 		netdev_dbg(dev, "TX: Normal stop queue\n");
 	}
@@ -443,7 +443,7 @@ static const struct net_device_ops virtio_can_netdev_ops = {
 
 static int register_virtio_can_dev(struct net_device *dev)
 {
-	dev->flags |= IFF_ECHO;	/* we support local echo */
+	dev->flags |= IFF_ECHO; /* we support local echo */
 	dev->netdev_ops = &virtio_can_netdev_ops;
 
 	return register_candev(dev);
@@ -488,7 +488,8 @@ static int virtio_can_read_tx_queue(struct virtqueue *vq)
 			netdev_warn(dev, "TX ACK: Result = %u\n", result);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-		stats->tx_bytes += can_get_echo_skb(dev, can_tx_msg->putidx, NULL);
+		stats->tx_bytes +=
+			can_get_echo_skb(dev, can_tx_msg->putidx, NULL);
 #else
 		stats->tx_bytes += can_get_echo_skb(dev, can_tx_msg->putidx);
 #endif
@@ -610,20 +611,24 @@ static int virtio_can_read_rx_queue(struct virtqueue *vq)
 	if (can_flags & VIRTIO_CAN_FLAGS_RTR) {
 		if (!virtio_has_feature(vq->vdev, VIRTIO_CAN_F_RTR_FRAMES)) {
 			stats->rx_dropped++;
-			netdev_warn(dev, "RX: CAN Id 0x%08x: RTR not negotiated\n",
+			netdev_warn(dev,
+				    "RX: CAN Id 0x%08x: RTR not negotiated\n",
 				    can_id);
 			goto putback;
 		}
 		if (can_flags & VIRTIO_CAN_FLAGS_FD) {
 			stats->rx_dropped++;
-			netdev_warn(dev, "RX: CAN Id 0x%08x: RTR with FD not possible\n",
-				    can_id);
+			netdev_warn(
+				dev,
+				"RX: CAN Id 0x%08x: RTR with FD not possible\n",
+				can_id);
 			goto putback;
 		}
 
 		if (len > 0xF) {
 			stats->rx_dropped++;
-			netdev_warn(dev, "RX: CAN Id 0x%08x: RTR with DLC > 0xF\n",
+			netdev_warn(dev,
+				    "RX: CAN Id 0x%08x: RTR with DLC > 0xF\n",
 				    can_id);
 			goto putback;
 		}
@@ -642,7 +647,8 @@ static int virtio_can_read_rx_queue(struct virtqueue *vq)
 	if (can_flags & VIRTIO_CAN_FLAGS_FD) {
 		if (!virtio_has_feature(vq->vdev, VIRTIO_CAN_F_CAN_FD)) {
 			stats->rx_dropped++;
-			netdev_warn(dev, "RX: CAN Id 0x%08x: FD not negotiated\n",
+			netdev_warn(dev,
+				    "RX: CAN Id 0x%08x: FD not negotiated\n",
 				    can_id);
 			goto putback;
 		}
@@ -654,8 +660,10 @@ static int virtio_can_read_rx_queue(struct virtqueue *vq)
 	} else {
 		if (!virtio_has_feature(vq->vdev, VIRTIO_CAN_F_CAN_CLASSIC)) {
 			stats->rx_dropped++;
-			netdev_warn(dev, "RX: CAN Id 0x%08x: classic not negotiated\n",
-				    can_id);
+			netdev_warn(
+				dev,
+				"RX: CAN Id 0x%08x: classic not negotiated\n",
+				can_id);
 			goto putback;
 		}
 
@@ -769,8 +777,8 @@ static void virtio_can_config_changed(struct virtio_device *vdev)
 	struct virtio_can_priv *can_priv = vdev->priv;
 	u16 status;
 
-	status = virtio_cread16(vdev, offsetof(struct virtio_can_config,
-					       status));
+	status = virtio_cread16(vdev,
+				offsetof(struct virtio_can_config, status));
 
 	if (!(status & VIRTIO_CAN_S_CTRL_BUSOFF))
 		return;
@@ -796,8 +804,8 @@ static void virtio_can_populate_vqs(struct virtio_device *vdev)
 		ret = virtio_can_add_inbuf(vq, &priv->rpkt[idx],
 					   sizeof(struct virtio_can_rx));
 		if (ret < 0) {
-			dev_dbg(&vdev->dev, "rpkt fill: ret=%d, idx=%u\n",
-				ret, idx);
+			dev_dbg(&vdev->dev, "rpkt fill: ret=%d, idx=%u\n", ret,
+				idx);
 			break;
 		}
 	}
@@ -809,19 +817,30 @@ static int virtio_can_find_vqs(struct virtio_can_priv *priv)
 	/* The order of RX and TX is exactly the opposite as in console and
 	 * network. Does not play any role but is a bad trap.
 	 */
-	static const char * const io_names[VIRTIO_CAN_QUEUE_COUNT] = {
-		"can-tx",
-		"can-rx",
-		"can-state-ctrl"
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+	struct virtqueue_info vqs_info[] = {
+		{ "can-tx", virtio_can_tx_intr },
+		{ "can-rx", virtio_can_rx_intr },
+		{ "can-state-ctrl", virtio_can_control_intr },
+	};
+#else
+	static const char *const io_names[VIRTIO_CAN_QUEUE_COUNT] = {
+		"can-tx", "can-rx", "can-state-ctrl"
 	};
 
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_TX] = virtio_can_tx_intr;
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_RX] = virtio_can_rx_intr;
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_CONTROL] = virtio_can_control_intr;
+#endif
 
 	/* Find the queues. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+	return virtio_find_vqs(priv->vdev, VIRTIO_CAN_QUEUE_COUNT, priv->vqs,
+			       vqs_info, NULL);
+#else
 	return virtio_find_vqs(priv->vdev, VIRTIO_CAN_QUEUE_COUNT, priv->vqs,
 			       priv->io_callbacks, io_names, NULL);
+#endif
 }
 
 /* Function must not be called before virtio_can_find_vqs() has been run */

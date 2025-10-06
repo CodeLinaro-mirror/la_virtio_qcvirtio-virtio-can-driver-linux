@@ -10,6 +10,7 @@
 #include <linux/virtio_ids.h>
 #include <linux/virtio_config.h>
 
+/* clang-format off */
 /* Feature bit numbers */
 #define VIRTIO_CAN_F_CAN_CLASSIC        0
 #define VIRTIO_CAN_F_CAN_FD             1
@@ -72,4 +73,5 @@ struct virtio_can_control_in {
 	__u8 result;
 };
 
+/* clang-format on */
 #endif /* #ifndef _LINUX_VIRTIO_VIRTIO_CAN_H */
