@@ -1053,8 +1053,8 @@ static struct virtio_device_id virtio_can_id_table[] = {
 static unsigned int features[] = {
 	VIRTIO_CAN_F_CAN_CLASSIC,
 	VIRTIO_CAN_F_CAN_FD,
-	VIRTIO_CAN_F_LATE_TX_ACK,
 	VIRTIO_CAN_F_RTR_FRAMES,
+	VIRTIO_CAN_F_LATE_TX_ACK,
 };
 
 static struct virtio_driver virtio_can_driver = {

@@ -14,8 +14,8 @@
 /* Feature bit numbers */
 #define VIRTIO_CAN_F_CAN_CLASSIC        0
 #define VIRTIO_CAN_F_CAN_FD             1
-#define VIRTIO_CAN_F_LATE_TX_ACK        2
-#define VIRTIO_CAN_F_RTR_FRAMES         3
+#define VIRTIO_CAN_F_RTR_FRAMES         2
+#define VIRTIO_CAN_F_LATE_TX_ACK        3
 
 /* CAN Result Types */
 #define VIRTIO_CAN_RESULT_OK            0
