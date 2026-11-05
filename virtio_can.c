@@ -44,10 +44,14 @@
 #endif
 
 struct virtio_can_tx {
-	struct list_head list;
 	unsigned int putidx;
 	struct virtio_can_tx_out tx_out;
 	struct virtio_can_tx_in tx_in;
+};
+
+struct virtio_can_control {
+	struct virtio_can_control_out cpkt_out;
+	struct virtio_can_control_in cpkt_in;
 };
 
 /* virtio_can private data structure */
@@ -63,21 +67,20 @@ struct virtio_can_priv {
 	struct virtio_device *vdev;
 	/* The virtqueues */
 	struct virtqueue *vqs[VIRTIO_CAN_QUEUE_COUNT];
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
 	/* I/O callback function pointers for the virtqueues */
 	vq_callback_t *io_callbacks[VIRTIO_CAN_QUEUE_COUNT];
+#endif
 	/* Lock for TX operations */
 	spinlock_t tx_lock;
 	/* Control queue lock. Defensive programming, may be not needed */
 	struct mutex ctrl_lock;
 	/* Wait for control queue processing without polling */
 	struct completion ctrl_done;
-	/* List of virtio CAN TX message */
-	struct list_head tx_list;
 	/* Array of receive queue messages */
 	struct virtio_can_rx rpkt[128];
 	/* Those control queue messages cannot live on the stack! */
-	struct virtio_can_control_out cpkt_out;
-	struct virtio_can_control_in cpkt_in;
+	struct virtio_can_control can_ctr_msg;
 	/* Data to get and maintain the putidx for local TX echo */
 	struct ida tx_putidx_ida;
 	/* In flight TX messages */
@@ -124,7 +127,7 @@ static int virtio_can_alloc_tx_idx(struct virtio_can_priv *priv)
 	int tx_idx;
 
 	tx_idx = ida_alloc_range(&priv->tx_putidx_ida, 0,
-				 priv->can.echo_skb_max - 1, GFP_KERNEL);
+				 priv->can.echo_skb_max - 1, GFP_ATOMIC);
 	if (tx_idx >= 0)
 		atomic_add(1, &priv->tx_inflight);
 
@@ -174,6 +177,7 @@ static u8 virtio_can_send_ctrl_msg(struct net_device *ndev, u16 msg_type)
 	struct scatterlist sg_out, sg_in, *sgs[2] = { &sg_out, &sg_in };
 	struct virtio_can_priv *priv = netdev_priv(ndev);
 	struct device *dev = &priv->vdev->dev;
+	u8 result = VIRTIO_CAN_RESULT_NOT_OK;
 	struct virtqueue *vq;
 	unsigned int len;
 	int err;
@@ -185,30 +189,39 @@ static u8 virtio_can_send_ctrl_msg(struct net_device *ndev, u16 msg_type)
 	 */
 	mutex_lock(&priv->ctrl_lock);
 
-	priv->cpkt_out.msg_type = cpu_to_le16(msg_type);
-	sg_init_one(&sg_out, &priv->cpkt_out, sizeof(priv->cpkt_out));
-	sg_init_one(&sg_in, &priv->cpkt_in, sizeof(priv->cpkt_in));
+	priv->can_ctr_msg.cpkt_out.msg_type = cpu_to_le16(msg_type);
+	sg_init_one(&sg_out, &priv->can_ctr_msg.cpkt_out,
+		    sizeof(priv->can_ctr_msg.cpkt_out));
+	sg_init_one(&sg_in, &priv->can_ctr_msg.cpkt_in,
+		    sizeof(priv->can_ctr_msg.cpkt_in));
+
+	reinit_completion(&priv->ctrl_done);
 
 	err = virtqueue_add_sgs(vq, sgs, 1u, 1u, priv, GFP_ATOMIC);
 	if (err != 0) {
 		/* Not expected to happen */
 		dev_err(dev, "%s(): virtqueue_add_sgs() failed\n", __func__);
+		goto error_unlock;
 	}
 
 	if (!virtqueue_kick(vq)) {
 		/* Not expected to happen */
 		dev_err(dev, "%s(): Kick failed\n", __func__);
+		goto error_unlock;
 	}
 
 	while (!virtqueue_get_buf(vq, &len) && !virtqueue_is_broken(vq))
 		wait_for_completion(&priv->ctrl_done);
 
+	result = priv->can_ctr_msg.cpkt_in.result;
+
+error_unlock:
 	mutex_unlock(&priv->ctrl_lock);
 
-	return priv->cpkt_in.result;
+	return result;
 }
 
-static void virtio_can_start(struct net_device *ndev)
+static int virtio_can_start(struct net_device *ndev)
 {
 	struct virtio_can_priv *priv = netdev_priv(ndev);
 	u8 result;
@@ -217,14 +230,13 @@ static void virtio_can_start(struct net_device *ndev)
 	if (result != VIRTIO_CAN_RESULT_OK) {
 		/* Not expected to happen */
 		netdev_err(ndev, "CAN controller start failed\n");
+		return -EIO;
 	}
 
 	priv->busoff_pending = false;
 	priv->can.state = CAN_STATE_ERROR_ACTIVE;
 
-	/* Switch carrier on if device was not connected to the bus */
-	if (!netif_carrier_ok(ndev))
-		netif_carrier_on(ndev);
+	return 0;
 }
 
 /* See also m_can.c/m_can_set_mode()
@@ -240,9 +252,13 @@ static void virtio_can_start(struct net_device *ndev)
  */
 static int virtio_can_set_mode(struct net_device *dev, enum can_mode mode)
 {
+	int err;
+
 	switch (mode) {
 	case CAN_MODE_START:
-		virtio_can_start(dev);
+		err = virtio_can_start(dev);
+		if (err)
+			return err;
 		netif_wake_queue(dev);
 		break;
 	default:
@@ -253,26 +269,37 @@ static int virtio_can_set_mode(struct net_device *dev, enum can_mode mode)
 }
 
 /* Called by issuing "ip link set up can0" */
-static int virtio_can_open(struct net_device *dev)
+static int virtio_can_open(struct net_device *ndev)
 {
-	/* start the virtio_can controller */
-	virtio_can_start(dev);
+	int err;
+
+	err = open_candev(ndev);
+	if (err)
+		return err;
+
+	err = virtio_can_start(ndev);
+	if (err) {
+		close_candev(ndev);
+		return err;
+	}
 
 	/* RX and TX napi were already enabled in virtio_can_probe() */
-	netif_start_queue(dev);
+	netif_start_queue(ndev);
 
 	return 0;
 }
 
-static void virtio_can_stop(struct net_device *ndev)
+static int virtio_can_stop(struct net_device *ndev)
 {
 	struct virtio_can_priv *priv = netdev_priv(ndev);
 	struct device *dev = &priv->vdev->dev;
 	u8 result;
 
 	result = virtio_can_send_ctrl_msg(ndev, VIRTIO_CAN_SET_CTRL_MODE_STOP);
-	if (result != VIRTIO_CAN_RESULT_OK)
+	if (result != VIRTIO_CAN_RESULT_OK) {
 		dev_err(dev, "CAN controller stop failed\n");
+		return -EIO;
+	}
 
 	priv->busoff_pending = false;
 	priv->can.state = CAN_STATE_STOPPED;
@@ -280,18 +307,22 @@ static void virtio_can_stop(struct net_device *ndev)
 	/* Switch carrier off if device was connected to the bus */
 	if (netif_carrier_ok(ndev))
 		netif_carrier_off(ndev);
+
+	return 0;
 }
 
 static int virtio_can_close(struct net_device *dev)
 {
+	int err;
+
 	netif_stop_queue(dev);
 	/* Keep RX napi active to allow dropping of pending RX CAN messages,
 	 * keep TX napi active to allow processing of cancelled CAN messages
 	 */
-	virtio_can_stop(dev);
+	err = virtio_can_stop(dev);
 	close_candev(dev);
 
-	return 0;
+	return err;
 }
 
 static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
@@ -336,6 +367,7 @@ static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
 
 	can_tx_msg = kzalloc(sizeof(*can_tx_msg), GFP_ATOMIC);
 	if (!can_tx_msg) {
+		kfree_skb(skb);
 		dev->stats.tx_dropped++;
 		goto kick; /* No way to return NET_XMIT_DROP here */
 	}
@@ -373,41 +405,53 @@ static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
 		 */
 		WARN_ON_ONCE(putidx == -ENOSPC);
 		kfree(can_tx_msg);
+		kfree_skb(skb);
 		dev->stats.tx_dropped++;
 		goto kick; /* No way to return NET_XMIT_DROP here */
 	}
 
 	can_tx_msg->putidx = (unsigned int)putidx;
 
-	/* Protect list operation */
-	spin_lock_irqsave(&priv->tx_lock, flags);
-	list_add_tail(&can_tx_msg->list, &priv->tx_list);
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
-
 	/* Push loopback echo. Will be looped back on TX interrupt/TX NAPI */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-	can_put_echo_skb(skb, dev, can_tx_msg->putidx, 0);
+	err = can_put_echo_skb(skb, dev, can_tx_msg->putidx, 0);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	err = can_put_echo_skb(skb, dev, can_tx_msg->putidx);
 #else
 	can_put_echo_skb(skb, dev, can_tx_msg->putidx);
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	if (unlikely(err)) {
+		/* skb was already freed by can_put_echo_skb() on error */
+		virtio_can_free_tx_idx(priv, can_tx_msg->putidx);
+		kfree(can_tx_msg);
+		dev->stats.tx_dropped++;
+		goto kick;
+	}
 #endif
 
 	/* Protect queue and list operations */
 	spin_lock_irqsave(&priv->tx_lock, flags);
 	err = virtqueue_add_sgs(vq, sgs, 1u, 1u, can_tx_msg, GFP_ATOMIC);
+	spin_unlock_irqrestore(&priv->tx_lock, flags);
 	if (unlikely(err)) { /* checking vq->num_free in flow control */
-		list_del(&can_tx_msg->list);
+		/*
+		 * can_put_echo_skb() already consumed skb via consume_skb(),
+		 * so returning NETDEV_TX_BUSY would cause the stack to requeue
+		 * a freed pointer. Drop the frame and return OK instead.
+		 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
 		can_free_echo_skb(dev, can_tx_msg->putidx, NULL);
 #else
 		can_free_echo_skb(dev, can_tx_msg->putidx);
 #endif
 		virtio_can_free_tx_idx(priv, can_tx_msg->putidx);
-		spin_unlock_irqrestore(&priv->tx_lock, flags);
 		netif_stop_queue(dev);
 		kfree(can_tx_msg);
+		dev->stats.tx_dropped++;
 		/* Expected never to be seen */
 		netdev_warn(dev, "TX: Stop queue, err = %d\n", err);
-		xmit_ret = NETDEV_TX_BUSY;
 		goto kick;
 	}
 
@@ -420,15 +464,15 @@ static netdev_tx_t virtio_can_start_xmit(struct sk_buff *skb,
 		netdev_dbg(dev, "TX: Normal stop queue\n");
 	}
 
-	spin_unlock_irqrestore(&priv->tx_lock, flags);
-
 kick:
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
 	if (netif_queue_stopped(dev) || !netdev_xmit_more())
 #endif
 	{
+		spin_lock_irqsave(&priv->tx_lock, flags);
 		if (!virtqueue_kick(vq))
 			netdev_err(dev, "%s(): Kick failed\n", __func__);
+		spin_unlock_irqrestore(&priv->tx_lock, flags);
 	}
 
 	return xmit_ret;
@@ -438,7 +482,6 @@ static const struct net_device_ops virtio_can_netdev_ops = {
 	.ndo_open = virtio_can_open,
 	.ndo_stop = virtio_can_close,
 	.ndo_start_xmit = virtio_can_start_xmit,
-	.ndo_change_mtu = can_change_mtu,
 };
 
 static int register_virtio_can_dev(struct net_device *dev)
@@ -479,21 +522,32 @@ static int virtio_can_read_tx_queue(struct virtqueue *vq)
 	}
 
 	if (can_priv->can.state < CAN_STATE_BUS_OFF) {
-		/* Here also frames with result != VIRTIO_CAN_RESULT_OK are
-		 * echoed. Intentional to bring a waiting process in an upper
-		 * layer to an end.
-		 * TODO: Any better means to indicate a problem here?
-		 */
-		if (result != VIRTIO_CAN_RESULT_OK)
-			netdev_warn(dev, "TX ACK: Result = %u\n", result);
+		if (result != VIRTIO_CAN_RESULT_OK) {
+			struct can_frame *skb_cf;
+			struct sk_buff *skb = alloc_can_err_skb(dev, &skb_cf);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-		stats->tx_bytes +=
-			can_get_echo_skb(dev, can_tx_msg->putidx, NULL);
+			if (skb) {
+				skb_cf->can_id |= CAN_ERR_CRTL;
+				skb_cf->data[1] |= CAN_ERR_CRTL_UNSPEC;
+				netif_rx(skb);
+			}
+			netdev_warn(dev, "TX ACK: Result = %u\n", result);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+			can_free_echo_skb(dev, can_tx_msg->putidx, NULL);
 #else
-		stats->tx_bytes += can_get_echo_skb(dev, can_tx_msg->putidx);
+			can_free_echo_skb(dev, can_tx_msg->putidx);
 #endif
-		stats->tx_packets++;
+			stats->tx_dropped++;
+		} else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+			stats->tx_bytes +=
+				can_get_echo_skb(dev, can_tx_msg->putidx, NULL);
+#else
+			stats->tx_bytes +=
+				can_get_echo_skb(dev, can_tx_msg->putidx);
+#endif
+			stats->tx_packets++;
+		}
 	} else {
 		netdev_dbg(dev, "TX ACK: Controller inactive, drop echo\n");
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
@@ -501,9 +555,9 @@ static int virtio_can_read_tx_queue(struct virtqueue *vq)
 #else
 		can_free_echo_skb(dev, can_tx_msg->putidx);
 #endif
+		stats->tx_dropped++;
 	}
 
-	list_del(&can_tx_msg->list);
 	virtio_can_free_tx_idx(can_priv, can_tx_msg->putidx);
 
 	/* Flow control */
@@ -688,7 +742,7 @@ static int virtio_can_read_rx_queue(struct virtqueue *vq)
 	if (netif_receive_skb(skb) == NET_RX_SUCCESS) {
 		stats->rx_packets++;
 		if (!(can_flags & VIRTIO_CAN_FLAGS_RTR))
-			stats->rx_bytes += cf->len;
+			stats->rx_bytes += len;
 	}
 
 putback:
@@ -790,8 +844,7 @@ static void virtio_can_config_changed(struct virtio_device *vdev)
 	}
 }
 
-static void virtio_can_populate_vqs(struct virtio_device *vdev)
-
+static void virtio_can_populate_rx_vq(struct virtio_device *vdev)
 {
 	struct virtio_can_priv *priv = vdev->priv;
 	struct virtqueue *vq;
@@ -814,15 +867,16 @@ static void virtio_can_populate_vqs(struct virtio_device *vdev)
 
 static int virtio_can_find_vqs(struct virtio_can_priv *priv)
 {
-	/* The order of RX and TX is exactly the opposite as in console and
-	 * network. Does not play any role but is a bad trap.
-	 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
 	struct virtqueue_info vqs_info[] = {
 		{ "can-tx", virtio_can_tx_intr },
 		{ "can-rx", virtio_can_rx_intr },
 		{ "can-state-ctrl", virtio_can_control_intr },
 	};
+
+	/* Find the queues. */
+	return virtio_find_vqs(priv->vdev, VIRTIO_CAN_QUEUE_COUNT, priv->vqs,
+			       vqs_info, NULL);
 #else
 	static const char *const io_names[VIRTIO_CAN_QUEUE_COUNT] = {
 		"can-tx", "can-rx", "can-state-ctrl"
@@ -831,13 +885,8 @@ static int virtio_can_find_vqs(struct virtio_can_priv *priv)
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_TX] = virtio_can_tx_intr;
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_RX] = virtio_can_rx_intr;
 	priv->io_callbacks[VIRTIO_CAN_QUEUE_CONTROL] = virtio_can_control_intr;
-#endif
 
 	/* Find the queues. */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
-	return virtio_find_vqs(priv->vdev, VIRTIO_CAN_QUEUE_COUNT, priv->vqs,
-			       vqs_info, NULL);
-#else
 	return virtio_find_vqs(priv->vdev, VIRTIO_CAN_QUEUE_COUNT, priv->vqs,
 			       priv->io_callbacks, io_names, NULL);
 #endif
@@ -847,43 +896,47 @@ static int virtio_can_find_vqs(struct virtio_can_priv *priv)
 static void virtio_can_del_vq(struct virtio_device *vdev)
 {
 	struct virtio_can_priv *priv = vdev->priv;
-	struct list_head *cursor, *next;
+	struct virtio_can_tx *can_tx_msg;
 	struct virtqueue *vq;
+	int q;
+
+	vq = priv->vqs[VIRTIO_CAN_QUEUE_TX];
+
+	if (!vq)
+		return;
 
 	/* Reset the device */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0)
+	virtio_reset_device(vdev);
+#else
 	if (vdev->config->reset)
 		vdev->config->reset(vdev);
+#endif
 
 	/* From here we have dead silence from the device side so no locks
 	 * are needed to protect against device side events.
 	 */
 
-	vq = priv->vqs[VIRTIO_CAN_QUEUE_CONTROL];
-	while (virtqueue_detach_unused_buf(vq))
-		; /* Do nothing, content allocated statically */
-
-	vq = priv->vqs[VIRTIO_CAN_QUEUE_RX];
-	while (virtqueue_detach_unused_buf(vq))
-		; /* Do nothing, content allocated statically */
-
-	vq = priv->vqs[VIRTIO_CAN_QUEUE_TX];
-	while (virtqueue_detach_unused_buf(vq))
-		; /* Do nothing, content to be de-allocated separately */
-
-	/* Is keeping track of allocated elements by an own linked list
-	 * really necessary or may this be optimized using only
-	 * virtqueue_detach_unused_buf()?
-	 */
-	list_for_each_safe(cursor, next, &priv->tx_list) {
-		struct virtio_can_tx *can_tx;
-
-		can_tx = list_entry(cursor, struct virtio_can_tx, list);
-		list_del(cursor);
-		kfree(can_tx);
+	/* Free pending TX buffers which were allocated in virtio_can_start_xmit() */
+	while ((can_tx_msg = virtqueue_detach_unused_buf(vq))) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+		can_free_echo_skb(priv->dev, can_tx_msg->putidx, NULL);
+#else
+		can_free_echo_skb(priv->dev, can_tx_msg->putidx);
+#endif
+		virtio_can_free_tx_idx(priv, can_tx_msg->putidx);
+		kfree(can_tx_msg);
 	}
+
+	/* RX and control queue buffers are managed elsewhere, just detach */
+	for (q = VIRTIO_CAN_QUEUE_RX; q < VIRTIO_CAN_QUEUE_COUNT; q++)
+		while (virtqueue_detach_unused_buf(priv->vqs[q]))
+			;
 
 	if (vdev->config->del_vqs)
 		vdev->config->del_vqs(vdev);
+
+	memset(priv->vqs, 0, sizeof(priv->vqs));
 }
 
 /* See virtio_net.c/virtnet_remove() and also m_can.c/m_can_plat_remove() */
@@ -891,6 +944,9 @@ static void virtio_can_remove(struct virtio_device *vdev)
 {
 	struct virtio_can_priv *priv = vdev->priv;
 	struct net_device *dev = priv->dev;
+
+	napi_disable(&priv->napi);
+	napi_disable(&priv->napi_tx);
 
 	unregister_candev(dev);
 
@@ -952,9 +1008,15 @@ static int virtio_can_probe(struct virtio_device *vdev)
 	vdev->priv = priv;
 
 	priv->can.do_set_mode = virtio_can_set_mode;
+	priv->can.bittiming.bitrate = CAN_BITRATE_UNKNOWN;
 	/* Set Virtio CAN supported operations */
 	priv->can.ctrlmode_supported = CAN_CTRLMODE_BERR_REPORTING;
 	if (virtio_has_feature(vdev, VIRTIO_CAN_F_CAN_FD)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+		priv->can.fd.data_bittiming.bitrate = CAN_BITRATE_UNKNOWN;
+#else
+		priv->can.data_bittiming.bitrate = CAN_BITRATE_UNKNOWN;
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 17, 0)
 		err = can_set_static_ctrlmode(dev, CAN_CTRLMODE_FD);
 		if (err != 0)
@@ -969,22 +1031,21 @@ static int virtio_can_probe(struct virtio_device *vdev)
 	if (err != 0)
 		goto on_failure;
 
-	INIT_LIST_HEAD(&priv->tx_list);
-
 	spin_lock_init(&priv->tx_lock);
 	mutex_init(&priv->ctrl_lock);
 
 	init_completion(&priv->ctrl_done);
 
-	virtio_can_populate_vqs(vdev);
+	virtio_can_populate_rx_vq(vdev);
 
-	register_virtio_can_dev(dev);
+	err = register_virtio_can_dev(dev);
+	if (err) {
+		virtio_can_del_vq(vdev);
+		goto on_failure;
+	}
 
 	napi_enable(&priv->napi);
 	napi_enable(&priv->napi_tx);
-
-	/* Request device going live */
-	virtio_device_ready(vdev); /* Optionally done by virtio_dev_probe() */
 
 	return 0;
 
@@ -1005,9 +1066,13 @@ static int __maybe_unused virtio_can_freeze(struct virtio_device *vdev)
 	napi_disable(&priv->napi_tx);
 
 	if (netif_running(ndev)) {
+		int err;
+
 		netif_stop_queue(ndev);
 		netif_device_detach(ndev);
-		virtio_can_stop(ndev);
+		err = virtio_can_stop(ndev);
+		if (err)
+			return err;
 	}
 
 	priv->can.state = CAN_STATE_SLEEPING;
@@ -1029,14 +1094,18 @@ static int __maybe_unused virtio_can_restore(struct virtio_device *vdev)
 	err = virtio_can_find_vqs(priv);
 	if (err != 0)
 		return err;
-	virtio_can_populate_vqs(vdev);
-
-	priv->can.state = CAN_STATE_ERROR_ACTIVE;
+	virtio_can_populate_rx_vq(vdev);
 
 	if (netif_running(ndev)) {
-		virtio_can_start(ndev);
+		err = virtio_can_start(ndev);
+		if (err) {
+			virtio_can_del_vq(vdev);
+			return err;
+		}
 		netif_device_attach(ndev);
 		netif_start_queue(ndev);
+	} else {
+		priv->can.state = CAN_STATE_STOPPED;
 	}
 
 	napi_enable(&priv->napi);
